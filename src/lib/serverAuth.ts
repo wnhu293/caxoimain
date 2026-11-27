@@ -48,9 +48,71 @@ export function getTrustedClientIp(request: Request): string {
   return "direct-local";
 }
 
-function normalizeHost(raw?: string | null): string {
+function normalizeSingleHost(raw?: string | null): string {
   if (!raw) return "";
-  return raw.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0];
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .split("/")[0]
+    .replace(/:(80|443)$/, "");
+}
+
+function extractNormalizedHosts(raw?: string | null): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((part) => normalizeSingleHost(part))
+    .filter(Boolean);
+}
+
+/**
+ * Xác định Origin công khai thực tế của request khi chạy sau Reverse Proxy / Vercel / Hostinger / Cloudflare.
+ */
+export function resolveRequestOrigin(request: Request): string {
+  const originHeader = request.headers.get("origin")?.trim();
+  if (originHeader) {
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.origin;
+      }
+    } catch {}
+  }
+
+  const forwardedHost = extractNormalizedHosts(request.headers.get("x-forwarded-host"))[0];
+  const directHost = extractNormalizedHosts(request.headers.get("host"))[0];
+  const candidateHost = forwardedHost || directHost;
+  if (candidateHost && !candidateHost.startsWith("127.0.0.1") && !candidateHost.startsWith("0.0.0.0")) {
+    const rawProto = (request.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+    const isLocal = candidateHost.startsWith("localhost");
+    const proto = rawProto === "http" || rawProto === "https" ? rawProto : isLocal ? "http" : "https";
+    return `${proto}://${candidateHost}`;
+  }
+
+  for (const envUrl of [
+    process.env.APP_PUBLIC_URL,
+    process.env.NEXT_PUBLIC_SITE_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.replace(/^https?:\/\//, "")}`
+      : "",
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.replace(/^https?:\/\//, "")}` : "",
+  ]) {
+    if (envUrl && envUrl.trim()) {
+      try {
+        const parsed = new URL(envUrl.trim());
+        if (!parsed.hostname.includes("localhost")) {
+          return parsed.origin;
+        }
+      } catch {}
+    }
+  }
+
+  try {
+    return new URL(request.url).origin;
+  } catch {
+    return "http://localhost:3000";
+  }
 }
 
 /**
@@ -72,24 +134,31 @@ export function verifySameOriginCsrf(request: Request): NextResponse | null {
   }
 
   const expectedHosts = new Set<string>();
-  const reqHost = normalizeHost(request.headers.get("x-forwarded-host") || request.headers.get("host"));
-  if (reqHost) expectedHosts.add(reqHost);
+  for (const h of extractNormalizedHosts(request.headers.get("x-forwarded-host"))) {
+    expectedHosts.add(h);
+  }
+  for (const h of extractNormalizedHosts(request.headers.get("host"))) {
+    expectedHosts.add(h);
+  }
   try {
-    const urlHost = new URL(request.url).host.toLowerCase();
+    const urlHost = normalizeSingleHost(new URL(request.url).host);
     if (urlHost) expectedHosts.add(urlHost);
   } catch {}
-  for (const siteEnv of [process.env.NEXT_PUBLIC_SITE_URL, process.env.APP_PUBLIC_URL]) {
-    if (siteEnv) {
-      try {
-        expectedHosts.add(new URL(siteEnv).host.toLowerCase());
-      } catch {}
+  for (const siteEnv of [
+    process.env.NEXT_PUBLIC_SITE_URL,
+    process.env.APP_PUBLIC_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    process.env.VERCEL_URL,
+  ]) {
+    for (const h of extractNormalizedHosts(siteEnv)) {
+      expectedHosts.add(h);
     }
   }
 
   const origin = request.headers.get("origin")?.trim();
   if (origin) {
     try {
-      const originHost = new URL(origin).host.toLowerCase();
+      const originHost = normalizeSingleHost(new URL(origin).host);
       if (!expectedHosts.has(originHost)) {
         return NextResponse.json(
           { success: false, message: "Yêu cầu bị chặn bởi chính sách bảo vệ CSRF (Origin không khớp)." },
@@ -108,7 +177,7 @@ export function verifySameOriginCsrf(request: Request): NextResponse | null {
   const referer = request.headers.get("referer")?.trim();
   if (referer) {
     try {
-      const refererHost = new URL(referer).host.toLowerCase();
+      const refererHost = normalizeSingleHost(new URL(referer).host);
       if (!expectedHosts.has(refererHost)) {
         return NextResponse.json(
           { success: false, message: "Yêu cầu bị chặn bởi chính sách bảo vệ CSRF (Referer không khớp)." },

@@ -5,7 +5,7 @@ const cspDirectives = [
   `script-src 'self' 'unsafe-inline'${isProd ? "" : " 'unsafe-eval'"}`,
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' data: https://fonts.gstatic.com",
-  "img-src 'self' data: blob: https://images.unsplash.com https://img.vietqr.io https://api.vietqr.io https:",
+  "img-src 'self' data: blob: https://images.unsplash.com https://img.vietqr.io https://api.vietqr.io https://api.qrserver.com https:",
   "connect-src 'self' https://api.vietqr.io https://img.vietqr.io",
   "frame-src 'self' https://maps.google.com https://www.google.com",
   "frame-ancestors 'self'",
@@ -35,6 +35,10 @@ const nextConfig = {
       {
         protocol: 'https',
         hostname: 'img.vietqr.io',
+      },
+      {
+        protocol: 'https',
+        hostname: 'api.qrserver.com',
       },
     ],
   },

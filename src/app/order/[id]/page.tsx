@@ -68,6 +68,11 @@ export default function OrderTrackingPage() {
     description?: string;
   } | null>(null);
   const [payosQrFallbackActive, setPayosQrFallbackActive] = useState(false);
+  const [isCreatingPayOsLink, setIsCreatingPayOsLink] = useState(false);
+  const [payosStatusNotice, setPayosStatusNotice] = useState<{
+    configured: boolean;
+    error?: string;
+  } | null>(null);
   const [isCheckingPayment, setIsCheckingPayment] = useState(false);
   const [paymentCheckMsg, setPaymentCheckMsg] = useState<{
     type: "success" | "info" | "error";
@@ -156,6 +161,43 @@ export default function OrderTrackingPage() {
               setPaymentCheckMsg(null);
             }
 
+            if (incomingOrder.payosQrCode || incomingOrder.payosCheckoutUrl) {
+              const qrImg = incomingOrder.payosQrCode
+                ? `https://api.qrserver.com/v1/create-qr-code/?size=320x320&margin=2&ecc=H&color=2D0819&bgcolor=FFFFFF&data=${encodeURIComponent(incomingOrder.payosQrCode)}`
+                : null;
+              const fallbackQrImg =
+                incomingOrder.payosBin && incomingOrder.payosAccountNumber
+                  ? generateVietQrUrl({
+                      bankId: incomingOrder.payosBin,
+                      accountNo: incomingOrder.payosAccountNumber,
+                      accountName: incomingOrder.payosAccountName || "CA XOI COFFEE",
+                      amount: incomingOrder.payosAmount || incomingOrder.totalAmount,
+                      description: incomingOrder.payosDescription || incomingOrder.orderCode,
+                      template: "qr_only",
+                    })
+                  : null;
+              const resolvedCheckoutUrl =
+                incomingOrder.payosCheckoutUrl ||
+                (incomingOrder.payosPaymentLinkId
+                  ? `https://pay.payos.vn/web/${incomingOrder.payosPaymentLinkId}`
+                  : undefined);
+
+              setPayosPayment((prev) => ({
+                bin: incomingOrder.payosBin || prev?.bin,
+                checkoutUrl: resolvedCheckoutUrl || prev?.checkoutUrl,
+                qrImageUrl: qrImg || fallbackQrImg || prev?.qrImageUrl,
+                fallbackQrImageUrl: fallbackQrImg || prev?.fallbackQrImageUrl,
+                accountNumber: incomingOrder.payosAccountNumber || prev?.accountNumber,
+                accountName: incomingOrder.payosAccountName || prev?.accountName,
+                description: incomingOrder.payosDescription || prev?.description,
+              }));
+              setPayosStatusNotice(null);
+            } else if (data.payosConfigured === false) {
+              setPayosStatusNotice({ configured: false });
+            } else if (data.payosInitError) {
+              setPayosStatusNotice({ configured: true, error: String(data.payosInitError) });
+            }
+
             setOrder(incomingOrder);
             if (data.settings) {
               setSettings(data.settings);
@@ -201,55 +243,74 @@ export default function OrderTrackingPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, trackingToken]);
 
+  const requestPayOsPaymentLink = async (targetOrder: Order, manualRetry = false) => {
+    if (isCreatingPayOsLink) return;
+    setIsCreatingPayOsLink(true);
+    if (manualRetry) {
+      setPayosStatusNotice(null);
+    }
+    try {
+      const res = await fetch("/api/payments/payos/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orderId: targetOrder.id }),
+      });
+      const data = await res.json();
+
+      if (data?.alreadyPaid && data?.orderData) {
+        triggerThankYouOnce(targetOrder.id, data.orderData.paymentStatus);
+        setOrder((prev) =>
+          prev
+            ? {
+                ...prev,
+                paymentStatus: data.orderData.paymentStatus,
+                status: data.orderData.status,
+                paidAmount: data.orderData.paidAmount,
+              }
+            : null
+        );
+        return;
+      }
+
+      if (data?.success && data?.data) {
+        setPayosQrFallbackActive(false);
+        setPayosStatusNotice(null);
+        setPayosPayment({
+          bin: data.data.bin,
+          checkoutUrl: data.data.checkoutUrl,
+          qrImageUrl: data.data.qrImageUrl,
+          fallbackQrImageUrl: data.data.fallbackQrImageUrl,
+          accountNumber: data.data.accountNumber,
+          accountName: data.data.accountName,
+          description: data.data.description,
+        });
+      } else if (data?.configured === false) {
+        setPayosStatusNotice({ configured: false });
+      } else {
+        payosRequestedForRef.current = null;
+        setPayosStatusNotice({
+          configured: true,
+          error: data?.message || "Không thể khởi tạo liên kết thanh toán payOS.",
+        });
+      }
+    } catch {
+      payosRequestedForRef.current = null;
+      if (manualRetry) {
+        setPayosStatusNotice({
+          configured: true,
+          error: "Không thể kết nối máy chủ để tạo mã thanh toán payOS.",
+        });
+      }
+    } finally {
+      setIsCreatingPayOsLink(false);
+    }
+  };
+
   // Tự động lấy mã QR động & link thanh toán payOS khi đơn đang chờ thanh toán
   useEffect(() => {
     if (!order || order.status !== "PENDING_PAYMENT" || isOrderPaidStatus(order.paymentStatus)) {
       return;
     }
-    const requestKey = `${order.id}:${order.totalAmount}`;
-    if (payosRequestedForRef.current === requestKey) return;
-    payosRequestedForRef.current = requestKey;
-
-    fetch("/api/payments/payos/create", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ orderId: order.id }),
-    })
-      .then((res) => res.json())
-      .then((data) => {
-        if (data?.alreadyPaid && data?.orderData) {
-          triggerThankYouOnce(order.id, data.orderData.paymentStatus);
-          setOrder((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  paymentStatus: data.orderData.paymentStatus,
-                  status: data.orderData.status,
-                  paidAmount: data.orderData.paidAmount,
-                }
-              : null
-          );
-          return;
-        }
-        if (data?.success && data?.data) {
-          setPayosQrFallbackActive(false);
-          setPayosPayment({
-            bin: data.data.bin,
-            checkoutUrl: data.data.checkoutUrl,
-            qrImageUrl: data.data.qrImageUrl,
-            fallbackQrImageUrl: data.data.fallbackQrImageUrl,
-            accountNumber: data.data.accountNumber,
-            accountName: data.data.accountName,
-            description: data.data.description,
-          });
-        } else if (data?.configured !== false) {
-          // Cho phép thử lại ở chu kỳ sau nếu gặp lỗi mạng tạm thời
-          payosRequestedForRef.current = null;
-        }
-      })
-      .catch(() => {
-        payosRequestedForRef.current = null;
-      });
 
     if (typeof window !== "undefined" && window.location.search.includes("payos=success")) {
       fetch("/api/payments/payos/sync", {
@@ -280,6 +341,16 @@ export default function OrderTrackingPage() {
         })
         .catch(() => {});
     }
+
+    if (order.payosQrCode && order.payosCheckoutUrl) {
+      return;
+    }
+
+    const requestKey = `${order.id}:${order.totalAmount}`;
+    if (payosRequestedForRef.current === requestKey) return;
+    payosRequestedForRef.current = requestKey;
+
+    requestPayOsPaymentLink(order, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [order?.id, order?.status, order?.paymentStatus, order?.totalAmount]);
 
@@ -828,7 +899,7 @@ export default function OrderTrackingPage() {
                 </span>
               </div>
 
-              {payosPayment?.checkoutUrl && (
+              {payosPayment?.checkoutUrl ? (
                 <a
                   href={payosPayment.checkoutUrl}
                   target="_blank"
@@ -838,7 +909,34 @@ export default function OrderTrackingPage() {
                   <span>Mở cổng thanh toán payOS</span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
-              )}
+              ) : payosStatusNotice?.error ? (
+                <div className="bg-rose-50 border border-rose-200 rounded-xl p-2.5 space-y-2 text-[11px] text-rose-900">
+                  <div className="flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                    <span>
+                      Chưa tạo được link payOS tự động: <strong>{payosStatusNotice.error}</strong>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => requestPayOsPaymentLink(order, true)}
+                    disabled={isCreatingPayOsLink}
+                    className="w-full inline-flex items-center justify-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-3 rounded-lg transition-all disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isCreatingPayOsLink ? "animate-spin" : ""}`} />
+                    <span>{isCreatingPayOsLink ? "Đang tạo mã payOS..." : "Thử tạo lại cổng payOS"}</span>
+                  </button>
+                </div>
+              ) : payosStatusNotice?.configured === false ? (
+                <div className="bg-amber-50/90 border border-amber-200 rounded-xl px-3 py-2 text-[11px] text-coffee-700 leading-relaxed">
+                  Đang dùng mã VietQR trực tiếp của quán (chưa cấu hình khóa <code className="font-mono font-bold">payOS</code> trên máy chủ web).
+                </div>
+              ) : isCreatingPayOsLink ? (
+                <div className="w-full inline-flex items-center justify-center gap-2 bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold py-2.5 px-4 rounded-xl text-xs">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Đang khởi tạo cổng thanh toán payOS...</span>
+                </div>
+              ) : null}
 
               {copied && (
                 <p className="text-[11px] text-emerald-600 font-bold text-center">

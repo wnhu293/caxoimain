@@ -11,6 +11,7 @@ import {
   confirmPayOsWebhookUrl,
   invalidatePayOsConfigCache,
   resolvePayOsConfig,
+  verifyPayOsCredentialsLive,
   verifyPayOsWebhookSignature,
 } from "@/lib/payos";
 
@@ -124,8 +125,8 @@ export async function POST(request: Request) {
     process.env.PAYOS_CHECKSUM_KEY = checksumKey;
     process.env.PAYOS_WEBHOOK_URL = webhookUrl;
 
-    // 2. Lưu bền vững vào MySQL (fallback đa tiến trình / Serverless Vercel / Hostinger)
-    await savePayOsCredentialsToMySql({
+    // 2. Lưu bền vững vào MySQL (ưu tiên số 1 cho Serverless Vercel / Hostinger đa tiến trình)
+    const savedToMySql = await savePayOsCredentialsToMySql({
       clientId,
       apiKey,
       checksumKey,
@@ -134,6 +135,7 @@ export async function POST(request: Request) {
     invalidatePayOsConfigCache();
 
     // 3. Ghi vào file .env nếu môi trường cho phép ghi đĩa (local dev / VPS)
+    let savedToEnvFile = false;
     try {
       let content = fs.existsSync(ENV_PATH) ? fs.readFileSync(ENV_PATH, "utf-8") : "";
       content = updateEnvVariable(content, "PAYOS_CLIENT_ID", clientId);
@@ -141,9 +143,21 @@ export async function POST(request: Request) {
       content = updateEnvVariable(content, "PAYOS_CHECKSUM_KEY", checksumKey);
       content = updateEnvVariable(content, "PAYOS_WEBHOOK_URL", webhookUrl);
       fs.writeFileSync(ENV_PATH, content, "utf-8");
+      savedToEnvFile = true;
     } catch (fileErr: any) {
-      // Trên Vercel/Docker read-only sẽ dùng trực tiếp Environment Variables hoặc MySQL fallback
+      // Trên Vercel/Docker read-only sẽ dùng trực tiếp MySQL hoặc Environment Variables
       console.warn("[payOS Config API] Bỏ qua ghi file .env (read-only):", fileErr?.message);
+    }
+
+    if (!savedToMySql && !savedToEnvFile) {
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            "Không thể lưu bền vững khóa payOS vì máy chủ chưa kết nối được MySQL và hệ thống tệp tin ở chế độ chỉ đọc (Serverless). Vui lòng kiểm tra kết nối MYSQL_* hoặc khai báo PAYOS_CLIENT_ID, PAYOS_API_KEY, PAYOS_CHECKSUM_KEY trong Environment Variables trên Hosting.",
+        },
+        { status: 500 }
+      );
     }
 
     await recordAuditLogInMySql({
@@ -158,7 +172,9 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       success: true,
-      message: "Đã lưu cấu hình payOS thành công!",
+      message: savedToMySql
+        ? "Đã lưu cấu hình payOS vào cơ sở dữ liệu thành công! Toàn bộ trang đơn hàng đã kích hoạt QR động payOS."
+        : "Đã lưu cấu hình payOS vào tệp .env thành công!",
       data: {
         clientId,
         hasApiKey: true,
@@ -167,6 +183,7 @@ export async function POST(request: Request) {
         checksumKeyMasked: maskKey(checksumKey),
         webhookUrl,
         isConfigured: true,
+        source: savedToMySql ? "database" : "env",
       },
     });
   } catch (error: any) {
@@ -207,6 +224,19 @@ export async function PUT(request: Request) {
           code: result.code,
         },
         { status: result.ok ? 200 : 400 }
+      );
+    }
+
+    if (action === "TEST_CONNECTION") {
+      const liveRes = await verifyPayOsCredentialsLive();
+      return NextResponse.json(
+        {
+          success: liveRes.ok,
+          code: liveRes.code,
+          source: liveRes.source,
+          message: liveRes.message,
+        },
+        { status: liveRes.ok ? 200 : 400 }
       );
     }
 

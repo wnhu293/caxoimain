@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { Order } from "@/types";
 import { safeEqualStrings } from "@/lib/password";
+import { generateVietQrUrl } from "@/lib/vietqr";
 import {
   getPayOsCredentialsFromMySql,
   saveOrderPayOsLinkInMySql,
@@ -68,15 +69,73 @@ function cleanEnv(val?: string | null): string {
   return trimmed;
 }
 
+function isPlaceholderPayOsValue(val: string): boolean {
+  if (!val) return true;
+  const lower = val.toLowerCase();
+  return (
+    lower.startsWith("your_") ||
+    lower.startsWith("your-") ||
+    lower.includes("your_payos_") ||
+    lower.includes("your-cafe-domain.com") ||
+    lower === "changeme" ||
+    lower === "xxx" ||
+    /^<.*>$/.test(lower)
+  );
+}
+
+function cleanSecretValue(val?: string | null): string {
+  const cleaned = cleanEnv(val);
+  return isPlaceholderPayOsValue(cleaned) ? "" : cleaned;
+}
+
+function cleanWebhookUrlValue(val?: string | null): string {
+  const cleaned = cleanEnv(val);
+  if (!cleaned || isPlaceholderPayOsValue(cleaned)) return "";
+  return cleaned;
+}
+
+export function buildPayOsQrImageUrls(params: {
+  qrCode?: string | null;
+  bin?: string | null;
+  accountNumber?: string | null;
+  accountName?: string | null;
+  amount: number;
+  description: string;
+}): { qrImageUrl: string | null; fallbackQrImageUrl: string | null } {
+  const qrImageUrl = params.qrCode
+    ? `https://api.qrserver.com/v1/create-qr-code/?size=320x320&margin=2&ecc=H&color=2D0819&bgcolor=FFFFFF&data=${encodeURIComponent(params.qrCode)}`
+    : null;
+
+  const fallbackQrImageUrl =
+    params.bin && params.accountNumber
+      ? generateVietQrUrl({
+          bankId: params.bin,
+          accountNo: params.accountNumber,
+          accountName: params.accountName || "CA XOI COFFEE",
+          amount: params.amount,
+          description: params.description,
+          template: "qr_only",
+        })
+      : null;
+
+  return {
+    qrImageUrl: qrImageUrl || fallbackQrImageUrl,
+    fallbackQrImageUrl,
+  };
+}
+
 function resolveDefaultSiteUrl(): string {
   const siteUrl = cleanEnv(process.env.APP_PUBLIC_URL || process.env.NEXT_PUBLIC_SITE_URL);
-  if (siteUrl) return siteUrl.replace(/\/+$/, "");
+  if (siteUrl && !siteUrl.includes("localhost") && !isPlaceholderPayOsValue(siteUrl)) {
+    return siteUrl.replace(/\/+$/, "");
+  }
   if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
     return `https://${cleanEnv(process.env.VERCEL_PROJECT_PRODUCTION_URL).replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
   }
   if (process.env.VERCEL_URL) {
     return `https://${cleanEnv(process.env.VERCEL_URL).replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
   }
+  if (siteUrl) return siteUrl.replace(/\/+$/, "");
   return "http://localhost:3000";
 }
 
@@ -118,10 +177,10 @@ export function invalidatePayOsConfigCache(): void {
  * Đọc cấu hình payOS đồng bộ từ biến môi trường phía Server (process.env).
  */
 export function getPayOsConfig(): PayOsConfig {
-  const clientId = cleanEnv(process.env.PAYOS_CLIENT_ID);
-  const apiKey = cleanEnv(process.env.PAYOS_API_KEY);
-  const checksumKey = cleanEnv(process.env.PAYOS_CHECKSUM_KEY);
-  const webhookUrl = cleanEnv(process.env.PAYOS_WEBHOOK_URL);
+  const clientId = cleanSecretValue(process.env.PAYOS_CLIENT_ID);
+  const apiKey = cleanSecretValue(process.env.PAYOS_API_KEY);
+  const checksumKey = cleanSecretValue(process.env.PAYOS_CHECKSUM_KEY);
+  const webhookUrl = cleanWebhookUrlValue(process.env.PAYOS_WEBHOOK_URL);
 
   return buildConfigObject({
     clientId,
@@ -133,25 +192,15 @@ export function getPayOsConfig(): PayOsConfig {
 }
 
 /**
- * Đọc cấu hình payOS phía Server với cơ chế ưu tiên:
- * 1. Biến môi trường Server (`PAYOS_CLIENT_ID`, `PAYOS_API_KEY`, `PAYOS_CHECKSUM_KEY`, `PAYOS_WEBHOOK_URL`) trên Vercel / Hostinger.
- * 2. Fallback tự động sang cấu hình lưu trong MySQL (`business_settings`) nếu Admin cấu hình qua trang Quản trị.
+ * Đọc cấu hình payOS phía Server thông minh cho cả Vercel / Hostinger / VPS:
+ * 1. Ưu tiên khóa đã được Chủ quán lưu trực tiếp trong MySQL (`business_settings`) để đồng bộ tức thì trên mọi tiến trình Serverless mà không cần redeploy.
+ * 2. Fallback sang biến môi trường Server (`PAYOS_CLIENT_ID`, `PAYOS_API_KEY`, `PAYOS_CHECKSUM_KEY`, `PAYOS_WEBHOOK_URL`), tự động bỏ qua các giá trị mẫu (`your_payos_*`).
  */
 export async function resolvePayOsConfig(): Promise<PayOsConfig> {
-  const envClientId = cleanEnv(process.env.PAYOS_CLIENT_ID);
-  const envApiKey = cleanEnv(process.env.PAYOS_API_KEY);
-  const envChecksumKey = cleanEnv(process.env.PAYOS_CHECKSUM_KEY);
-  const envWebhookUrl = cleanEnv(process.env.PAYOS_WEBHOOK_URL);
-
-  if (envClientId && envApiKey && envChecksumKey) {
-    return buildConfigObject({
-      clientId: envClientId,
-      apiKey: envApiKey,
-      checksumKey: envChecksumKey,
-      webhookUrl: envWebhookUrl,
-      source: "env",
-    });
-  }
+  const envClientId = cleanSecretValue(process.env.PAYOS_CLIENT_ID);
+  const envApiKey = cleanSecretValue(process.env.PAYOS_API_KEY);
+  const envChecksumKey = cleanSecretValue(process.env.PAYOS_CHECKSUM_KEY);
+  const envWebhookUrl = cleanWebhookUrlValue(process.env.PAYOS_WEBHOOK_URL);
 
   const now = Date.now();
   if (!dbCredsCache || now >= dbCredsCache.expiresAt) {
@@ -163,16 +212,27 @@ export async function resolvePayOsConfig(): Promise<PayOsConfig> {
   }
 
   const dbCreds = dbCredsCache.data;
-  const clientId = envClientId || cleanEnv(dbCreds?.clientId);
-  const apiKey = envApiKey || cleanEnv(dbCreds?.apiKey);
-  const checksumKey = envChecksumKey || cleanEnv(dbCreds?.checksumKey);
-  const webhookUrl = envWebhookUrl || cleanEnv(dbCreds?.webhookUrl);
+  const dbClientId = cleanSecretValue(dbCreds?.clientId);
+  const dbApiKey = cleanSecretValue(dbCreds?.apiKey);
+  const dbChecksumKey = cleanSecretValue(dbCreds?.checksumKey);
+  const dbWebhookUrl = cleanWebhookUrlValue(dbCreds?.webhookUrl);
 
-  const usedDb = Boolean(
-    (!envClientId && dbCreds?.clientId) ||
-      (!envApiKey && dbCreds?.apiKey) ||
-      (!envChecksumKey && dbCreds?.checksumKey)
-  );
+  if (dbClientId && dbApiKey && dbChecksumKey) {
+    return buildConfigObject({
+      clientId: dbClientId,
+      apiKey: dbApiKey,
+      checksumKey: dbChecksumKey,
+      webhookUrl: dbWebhookUrl || envWebhookUrl,
+      source: "database",
+    });
+  }
+
+  const clientId = dbClientId || envClientId;
+  const apiKey = dbApiKey || envApiKey;
+  const checksumKey = dbChecksumKey || envChecksumKey;
+  const webhookUrl = dbWebhookUrl || envWebhookUrl;
+
+  const usedDb = Boolean(dbClientId || dbApiKey || dbChecksumKey);
 
   return buildConfigObject({
     clientId,
@@ -476,27 +536,33 @@ export async function createOrGetPayOsPaymentLink(params: {
       return { ok: true, data: linkData };
     }
 
-    // Mã "231" của payOS: orderCode đã tồn tại trên payOS -> kiểm tra xem đã PAID chưa, nếu chưa thì sinh mã mới để lấy đủ qrCode
+    // Mã "231" của payOS: orderCode đã tồn tại trên payOS -> chỉ coi là PAID của đơn này nếu payosOrderCode trong DB khớp
     if (String(json?.code) === "231") {
-      const existing = await getPayOsPaymentLinkInfo(candidateOrderCode, cfg);
-      if (existing.ok && existing.data.status === "PAID" && existing.data.amountPaid >= amount) {
-        return {
-          ok: true,
-          alreadyPaid: true,
-          data: {
-            bin: params.order.payosBin || "",
-            accountNumber: params.order.payosAccountNumber || "",
-            accountName: params.order.payosAccountName || "",
-            amount: existing.data.amount || amount,
-            description: activeDesc,
-            orderCode: existing.data.orderCode || candidateOrderCode,
-            currency: "VND",
-            paymentLinkId: existing.data.id,
-            status: "PAID",
-            checkoutUrl: `https://pay.payos.vn/web/${existing.data.id}`,
-            qrCode: params.order.payosQrCode || "",
-          },
-        };
+      const isSameLinkedOrder =
+        Boolean(params.order.payosOrderCode) &&
+        Number(params.order.payosOrderCode) === Number(candidateOrderCode);
+
+      if (isSameLinkedOrder) {
+        const existing = await getPayOsPaymentLinkInfo(candidateOrderCode, cfg);
+        if (existing.ok && existing.data.status === "PAID" && existing.data.amountPaid >= amount) {
+          return {
+            ok: true,
+            alreadyPaid: true,
+            data: {
+              bin: params.order.payosBin || "",
+              accountNumber: params.order.payosAccountNumber || "",
+              accountName: params.order.payosAccountName || "",
+              amount: existing.data.amount || amount,
+              description: activeDesc,
+              orderCode: existing.data.orderCode || candidateOrderCode,
+              currency: "VND",
+              paymentLinkId: existing.data.id,
+              status: "PAID",
+              checkoutUrl: `https://pay.payos.vn/web/${existing.data.id}`,
+              qrCode: params.order.payosQrCode || "",
+            },
+          };
+        }
       }
       candidateOrderCode = deriveCollisionSafePayOsOrderCode(baseNumericOrderCode, attempt);
       continue;
@@ -629,6 +695,88 @@ export async function getPayOsPaymentLinkInfo(
     return {
       ok: false,
       message: err?.message || "Lỗi kết nối API payOS.",
+    };
+  }
+}
+
+/**
+ * Kiểm tra trực tiếp cặp khóa PAYOS_CLIENT_ID & PAYOS_API_KEY với máy chủ api-merchant.payos.vn.
+ */
+export async function verifyPayOsCredentialsLive(): Promise<{
+  ok: boolean;
+  code?: string;
+  message: string;
+  source?: "env" | "database" | "none";
+}> {
+  const cfg = await resolvePayOsConfig();
+  if (!cfg.isConfigured) {
+    return {
+      ok: false,
+      source: cfg.source,
+      message: `Chưa đủ khóa cấu hình payOS (thiếu: ${cfg.missingVars.join(", ")}).`,
+    };
+  }
+
+  try {
+    const res = await fetch(`${PAYOS_API_BASE}/v2/payment-requests/1`, {
+      method: "GET",
+      headers: {
+        "x-client-id": cfg.clientId,
+        "x-api-key": cfg.apiKey,
+      },
+      cache: "no-store",
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const json = await res.json().catch(() => null);
+    const code = String(json?.code ?? res.status);
+    const desc = String(json?.desc || "");
+
+    if (res.status === 401 || res.status === 403 || code === "401" || code === "403") {
+      return {
+        ok: false,
+        code,
+        source: cfg.source,
+        message: `Khóa PAYOS_CLIENT_ID hoặc PAYOS_API_KEY không hợp lệ (${desc || `HTTP ${res.status}`}). Vui lòng kiểm tra lại trên my.payos.vn.`,
+      };
+    }
+
+    // Mã "00" (tồn tại đơn #1) hoặc "101" (đơn #1 không tồn tại nhưng xác thực kênh merchant thành công)
+    if (code === "00" || code === "101") {
+      return {
+        ok: true,
+        code,
+        source: cfg.source,
+        message: `Kết nối API payOS thành công! Kênh thanh toán đang hoạt động (nguồn khóa: ${cfg.source === "database" ? "MySQL Database" : "Biến môi trường Hosting"}).`,
+      };
+    }
+
+    const lowerDesc = desc.toLowerCase();
+    if (
+      lowerDesc.includes("không tồn tại") &&
+      !lowerDesc.includes("kênh") &&
+      !lowerDesc.includes("client") &&
+      !lowerDesc.includes("key")
+    ) {
+      return {
+        ok: true,
+        code,
+        source: cfg.source,
+        message: `Kết nối API payOS thành công! Kênh thanh toán hợp lệ (${desc}).`,
+      };
+    }
+
+    return {
+      ok: false,
+      code,
+      source: cfg.source,
+      message: desc || `payOS phản hồi mã ${code} (HTTP ${res.status}). Hãy kiểm tra trạng thái Kênh thanh toán trên my.payos.vn.`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      source: cfg.source,
+      message: `Không thể kết nối tới api-merchant.payos.vn: ${err?.message || "Timeout"}`,
     };
   }
 }

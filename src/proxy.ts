@@ -3,6 +3,16 @@ import type { NextRequest } from "next/server";
 import { jwtVerify } from "jose";
 import { COOKIE_NAME, resolveJwtSecretKey } from "@/lib/auth";
 
+function normalizeEdgeHost(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .split("/")[0]
+    .replace(/:(80|443)$/, "");
+}
+
 function checkEdgeCsrf(request: NextRequest): NextResponse | null {
   const method = request.method.toUpperCase();
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
@@ -18,21 +28,32 @@ function checkEdgeCsrf(request: NextRequest): NextResponse | null {
   }
 
   const expectedHosts = new Set<string>();
-  const hostHeader = (request.headers.get("x-forwarded-host") || request.headers.get("host") || "").trim().toLowerCase();
-  if (hostHeader) expectedHosts.add(hostHeader);
-  if (request.nextUrl.host) expectedHosts.add(request.nextUrl.host.toLowerCase());
-  for (const siteEnv of [process.env.NEXT_PUBLIC_SITE_URL, process.env.APP_PUBLIC_URL]) {
+  for (const rawHeader of [request.headers.get("x-forwarded-host"), request.headers.get("host")]) {
+    if (!rawHeader) continue;
+    for (const part of rawHeader.split(",")) {
+      const h = normalizeEdgeHost(part);
+      if (h) expectedHosts.add(h);
+    }
+  }
+  if (request.nextUrl.host) {
+    expectedHosts.add(normalizeEdgeHost(request.nextUrl.host));
+  }
+  for (const siteEnv of [
+    process.env.NEXT_PUBLIC_SITE_URL,
+    process.env.APP_PUBLIC_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    process.env.VERCEL_URL,
+  ]) {
     if (siteEnv) {
-      try {
-        expectedHosts.add(new URL(siteEnv).host.toLowerCase());
-      } catch {}
+      const h = normalizeEdgeHost(siteEnv);
+      if (h) expectedHosts.add(h);
     }
   }
 
   const origin = request.headers.get("origin")?.trim();
   if (origin) {
     try {
-      if (!expectedHosts.has(new URL(origin).host.toLowerCase())) {
+      if (!expectedHosts.has(normalizeEdgeHost(new URL(origin).host))) {
         return NextResponse.json(
           { success: false, message: "Forbidden. Origin không khớp (CSRF)." },
           { status: 403 }

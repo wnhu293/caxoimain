@@ -27,6 +27,8 @@ interface PayOsConfigState {
   checksumKeyMasked: string;
   webhookUrl: string;
   isConfigured: boolean;
+  source?: "env" | "database" | "none";
+  missingVars?: string[];
 }
 
 export default function PayOsConfigManager({ currentUser }: { currentUser?: any }) {
@@ -45,6 +47,7 @@ export default function PayOsConfigManager({ currentUser }: { currentUser?: any 
 
   const [isSaving, setIsSaving] = useState(false);
   const [isConfirmingWebhook, setIsConfirmingWebhook] = useState(false);
+  const [isTestingConnection, setIsTestingConnection] = useState(false);
   const [isTestingSignature, setIsTestingSignature] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
@@ -142,6 +145,27 @@ export default function PayOsConfigManager({ currentUser }: { currentUser?: any 
     }
   };
 
+  const handleTestConnection = async () => {
+    setNotice(null);
+    setIsTestingConnection(true);
+    try {
+      const res = await fetch("/api/admin/payos-config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "TEST_CONNECTION" }),
+      });
+      const data = await res.json();
+      setNotice({
+        type: data.success ? "success" : "error",
+        text: data.message || "Hoàn tất kiểm tra kết nối API payOS.",
+      });
+    } catch {
+      setNotice({ type: "error", text: "Lỗi kết nối máy chủ khi kiểm tra API payOS." });
+    } finally {
+      setIsTestingConnection(false);
+    }
+  };
+
   const handleTestSignature = async () => {
     setNotice(null);
     setIsTestingSignature(true);
@@ -181,14 +205,21 @@ export default function PayOsConfigManager({ currentUser }: { currentUser?: any 
                   Đang tải...
                 </span>
               ) : config?.isConfigured ? (
-                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-0.5 rounded-full">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Đã kích hoạt payOS
-                </span>
+                <>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Đã kích hoạt payOS
+                  </span>
+                  {config.source && config.source !== "none" && (
+                    <span className="text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2.5 py-0.5 rounded-full">
+                      {config.source === "database" ? "Nguồn: MySQL Database" : "Nguồn: Biến môi trường Hosting"}
+                    </span>
+                  )}
+                </>
               ) : (
                 <span className="inline-flex items-center gap-1 text-[11px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200 px-2.5 py-0.5 rounded-full">
                   <AlertTriangle className="w-3.5 h-3.5" />
-                  Chưa cấu hình khóa payOS
+                  Chưa cấu hình khóa payOS trên máy chủ này
                 </span>
               )}
             </div>
@@ -321,10 +352,22 @@ export default function PayOsConfigManager({ currentUser }: { currentUser?: any 
 
           {/* Webhook URL */}
           <div className="space-y-1.5">
-            <label className="text-xs font-bold text-coffee-900 flex items-center gap-1.5">
-              <Link2 className="w-3.5 h-3.5 text-indigo-600" />
-              <span>Webhook URL nhận thông báo (PAYOS_WEBHOOK_URL)</span>
-            </label>
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <label className="text-xs font-bold text-coffee-900 flex items-center gap-1.5">
+                <Link2 className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Webhook URL nhận thông báo (PAYOS_WEBHOOK_URL)</span>
+              </label>
+              {defaultWebhookEndpoint.startsWith("http") &&
+                webhookUrl.trim() !== defaultWebhookEndpoint && (
+                  <button
+                    type="button"
+                    onClick={() => setWebhookUrl(defaultWebhookEndpoint)}
+                    className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 underline"
+                  >
+                    Dùng tên miền hiện tại ({defaultWebhookEndpoint})
+                  </button>
+                )}
+            </div>
             <div className="flex gap-2">
               <input
                 type="url"
@@ -359,6 +402,21 @@ export default function PayOsConfigManager({ currentUser }: { currentUser?: any 
               >
                 {isSaving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                 <span>{isSaving ? "Đang lưu..." : "Lưu cấu hình payOS"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleTestConnection}
+                disabled={isTestingConnection || !config?.isConfigured}
+                className="inline-flex items-center gap-1.5 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold px-3.5 py-2.5 rounded-xl shadow-sm transition-all disabled:opacity-50"
+                title="Kiểm tra trực tiếp Client ID & API Key với máy chủ api-merchant.payos.vn"
+              >
+                {isTestingConnection ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                )}
+                <span>{isTestingConnection ? "Đang kiểm tra..." : "Kiểm tra kết nối API"}</span>
               </button>
 
               <button

@@ -2156,15 +2156,75 @@ export async function savePayOsCredentialsToMySql(creds: {
 }): Promise<boolean> {
   try {
     const currentPool = await ensureMySqlInitialized();
-    await currentPool.query(
-      `UPDATE business_settings
-       SET payos_client_id = ?,
-           payos_api_key = ?,
-           payos_checksum_key = ?,
-           payos_webhook_url = ?
-       WHERE id = 1`,
-      [creds.clientId, creds.apiKey, creds.checksumKey, creds.webhookUrl]
-    );
+    const runUpdate = async () => {
+      const [existingRows] = await currentPool.query<RowDataPacket[]>(
+        "SELECT id FROM business_settings WHERE id = 1 LIMIT 1"
+      );
+      if (existingRows.length === 0) {
+        await currentPool.query(
+          `INSERT INTO business_settings (
+            id, store_name, store_status, store_status_message, hotline, phone, address,
+            open_time, close_time, shipping_fee_mode, base_delivery_fee, free_delivery_min_cups,
+            max_slot_capacity_cups, prep_lead_time_minutes, vietqr_bank_id, vietqr_account_no, vietqr_account_name,
+            payos_client_id, payos_api_key, payos_checksum_key, payos_webhook_url
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            1,
+            INITIAL_SETTINGS.storeName,
+            INITIAL_SETTINGS.storeStatus,
+            INITIAL_SETTINGS.storeStatusMessage,
+            INITIAL_SETTINGS.hotline,
+            INITIAL_SETTINGS.hotline,
+            INITIAL_SETTINGS.heroLocation,
+            INITIAL_SETTINGS.openTime,
+            INITIAL_SETTINGS.closeTime,
+            INITIAL_SETTINGS.shippingFeeMode,
+            INITIAL_SETTINGS.baseDeliveryFee,
+            INITIAL_SETTINGS.freeDeliveryMinCups,
+            INITIAL_SETTINGS.maxSlotCapacityCups,
+            INITIAL_SETTINGS.prepLeadTimeMinutes,
+            INITIAL_SETTINGS.vietqrBankId,
+            INITIAL_SETTINGS.vietqrAccountNo,
+            INITIAL_SETTINGS.vietqrAccountName,
+            creds.clientId,
+            creds.apiKey,
+            creds.checksumKey,
+            creds.webhookUrl,
+          ]
+        );
+        return;
+      }
+
+      await currentPool.query(
+        `UPDATE business_settings
+         SET payos_client_id = ?,
+             payos_api_key = ?,
+             payos_checksum_key = ?,
+             payos_webhook_url = ?
+         WHERE id = 1`,
+        [creds.clientId, creds.apiKey, creds.checksumKey, creds.webhookUrl]
+      );
+    };
+
+    try {
+      await runUpdate();
+    } catch (innerErr: any) {
+      if (innerErr?.code === "ER_BAD_FIELD_ERROR") {
+        const conn = await currentPool.getConnection();
+        try {
+          const cols = await getExistingColumns(conn, "business_settings");
+          await addColumnIfMissing(conn, cols, "business_settings", "payos_client_id", "VARCHAR(191) DEFAULT NULL");
+          await addColumnIfMissing(conn, cols, "business_settings", "payos_api_key", "VARCHAR(255) DEFAULT NULL");
+          await addColumnIfMissing(conn, cols, "business_settings", "payos_checksum_key", "VARCHAR(255) DEFAULT NULL");
+          await addColumnIfMissing(conn, cols, "business_settings", "payos_webhook_url", "VARCHAR(500) DEFAULT NULL");
+        } finally {
+          conn.release();
+        }
+        await runUpdate();
+      } else {
+        throw innerErr;
+      }
+    }
     return true;
   } catch (error) {
     console.error("[MySQL] Lỗi savePayOsCredentialsToMySql:", error);

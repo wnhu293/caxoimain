@@ -9,12 +9,14 @@ import {
   getAuthenticatedStaff,
   getTrustedClientIp,
   requireStaffAuth,
+  resolveRequestOrigin,
   verifySameOriginCsrf,
 } from "@/lib/serverAuth";
 import { safeEqualStrings } from "@/lib/password";
 import { maskAddress, maskPersonName, maskPhone } from "@/lib/utils";
 import { consumeRateLimit, createRateLimitResponse } from "@/lib/rateLimit";
 import { isOrderPaidStatus } from "@/lib/paymentStatus";
+import { createOrGetPayOsPaymentLink, resolvePayOsConfig } from "@/lib/payos";
 import { syncOrderPaymentWithPayOs } from "@/lib/payosSync";
 import { Order } from "@/types";
 
@@ -70,18 +72,61 @@ export async function GET(
     );
   }
 
+  let payosConfigured: boolean | undefined = undefined;
+  let payosInitError: string | undefined = undefined;
+
   if (
     order.paymentMethod === "VIETQR_BANKING" &&
     order.status !== "CANCELLED" &&
     !isOrderPaidStatus(order.paymentStatus)
   ) {
     try {
-      const syncRes = await syncOrderPaymentWithPayOs(order, {
-        ipAddress: getTrustedClientIp(request),
-      });
-      order = syncRes.order;
-    } catch (syncErr) {
+      const cfg = await resolvePayOsConfig();
+      payosConfigured = cfg.isConfigured;
+
+      if (cfg.isConfigured) {
+        if (order.status === "PENDING_PAYMENT" && (!order.payosQrCode || !order.payosCheckoutUrl)) {
+          const origin = resolveRequestOrigin(request);
+          const orderPageUrl = `${origin.replace(/\/+$/, "")}/order/${encodeURIComponent(order.orderCode)}`;
+          const linkRes = await createOrGetPayOsPaymentLink({
+            order,
+            returnUrl: `${orderPageUrl}?payos=success`,
+            cancelUrl: `${orderPageUrl}?payos=cancel`,
+          });
+
+          if (linkRes.ok) {
+            order = {
+              ...order,
+              payosOrderCode: linkRes.data.orderCode,
+              payosPaymentLinkId: linkRes.data.paymentLinkId,
+              payosCheckoutUrl: linkRes.data.checkoutUrl,
+              payosQrCode: linkRes.data.qrCode,
+              payosBin: linkRes.data.bin,
+              payosAccountNumber: linkRes.data.accountNumber,
+              payosAccountName: linkRes.data.accountName,
+              payosDescription: linkRes.data.description,
+              payosAmount: linkRes.data.amount,
+            };
+            if (linkRes.alreadyPaid) {
+              const syncRes = await syncOrderPaymentWithPayOs(order, {
+                force: true,
+                ipAddress: getTrustedClientIp(request),
+              });
+              order = syncRes.order;
+            }
+          } else {
+            payosInitError = linkRes.message;
+          }
+        } else {
+          const syncRes = await syncOrderPaymentWithPayOs(order, {
+            ipAddress: getTrustedClientIp(request),
+          });
+          order = syncRes.order;
+        }
+      }
+    } catch (syncErr: any) {
       console.warn("[Orders GET] payOS active sync warning:", syncErr);
+      payosInitError = syncErr?.message || "Lỗi khởi tạo liên kết thanh toán payOS.";
     }
   }
 
@@ -130,6 +175,8 @@ export async function GET(
     data: responseOrder,
     isOwner: hasFullAccess,
     settings,
+    payosConfigured,
+    payosInitError,
   });
 }
 

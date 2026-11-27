@@ -77,6 +77,17 @@ export async function syncOrderPaymentWithPayOs(
   const task = (async (): Promise<PayOsSyncResult> => {
     lastSyncTimestampMap.set(order.id, Date.now());
     try {
+      const hasLinkedPayOs = Boolean(order.payosPaymentLinkId || order.payosOrderCode);
+      if (!hasLinkedPayOs && !options?.force) {
+        return {
+          checked: false,
+          configured: true,
+          updated: false,
+          paid: false,
+          order,
+        };
+      }
+
       const primaryLookup =
         order.payosPaymentLinkId ||
         order.payosOrderCode ||
@@ -84,7 +95,7 @@ export async function syncOrderPaymentWithPayOs(
 
       let infoRes = await getPayOsPaymentLinkInfo(primaryLookup, cfg);
       const fallbackNumeric = derivePayOsNumericOrderCode(order.orderCode);
-      if (!infoRes.ok && String(primaryLookup) !== String(fallbackNumeric)) {
+      if (!infoRes.ok && hasLinkedPayOs && String(primaryLookup) !== String(fallbackNumeric)) {
         infoRes = await getPayOsPaymentLinkInfo(fallbackNumeric, cfg);
       }
 

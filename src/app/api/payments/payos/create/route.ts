@@ -1,18 +1,26 @@
 import { NextResponse } from "next/server";
 import { getOrderByIdFromMySql } from "@/lib/mysql";
-import { createOrGetPayOsPaymentLink, resolvePayOsConfig } from "@/lib/payos";
+import {
+  buildPayOsQrImageUrls,
+  createOrGetPayOsPaymentLink,
+  resolvePayOsConfig,
+} from "@/lib/payos";
 import { syncOrderPaymentWithPayOs } from "@/lib/payosSync";
 import { isOrderPaidStatus } from "@/lib/paymentStatus";
-import { getTrustedClientIp, verifySameOriginCsrf } from "@/lib/serverAuth";
+import { getTrustedClientIp, resolveRequestOrigin } from "@/lib/serverAuth";
 import { consumeRateLimit, createRateLimitResponse } from "@/lib/rateLimit";
-import { generateVietQrUrl } from "@/lib/utils";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
-  const csrfError = verifySameOriginCsrf(request);
-  if (csrfError) return csrfError;
+  const fetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  if (fetchSite === "cross-site") {
+    return NextResponse.json(
+      { success: false, message: "Yêu cầu cross-site không được phép." },
+      { status: 403 }
+    );
+  }
 
   try {
     const ip = getTrustedClientIp(request);
@@ -29,7 +37,8 @@ export async function POST(request: Request) {
       return NextResponse.json({
         success: false,
         configured: false,
-        message: "payOS chưa được cấu hình.",
+        missingVars: cfg.missingVars,
+        message: "payOS chưa được cấu hình khóa kết nối trên máy chủ web.",
       });
     }
 
@@ -73,11 +82,7 @@ export async function POST(request: Request) {
       });
     }
 
-    const origin =
-      request.headers.get("origin") ||
-      process.env.APP_PUBLIC_URL ||
-      process.env.NEXT_PUBLIC_SITE_URL ||
-      "http://localhost:3000";
+    const origin = resolveRequestOrigin(request);
     const orderPageUrl = `${origin.replace(/\/+$/, "")}/order/${encodeURIComponent(order.orderCode)}`;
 
     const result = await createOrGetPayOsPaymentLink({
@@ -117,27 +122,21 @@ export async function POST(request: Request) {
       }
     }
 
-    const qrImageUrl = result.data.qrCode
-      ? `https://api.qrserver.com/v1/create-qr-code/?size=320x320&margin=2&ecc=H&color=2D0819&bgcolor=FFFFFF&data=${encodeURIComponent(result.data.qrCode)}`
-      : null;
-
-    const fallbackQrImageUrl =
-      result.data.bin && result.data.accountNumber
-        ? generateVietQrUrl({
-            bankId: result.data.bin,
-            accountNo: result.data.accountNumber,
-            accountName: result.data.accountName || "CA XOI COFFEE",
-            amount: result.data.amount || order.totalAmount,
-            description: result.data.description || order.orderCode,
-          })
-        : null;
+    const { qrImageUrl, fallbackQrImageUrl } = buildPayOsQrImageUrls({
+      qrCode: result.data.qrCode,
+      bin: result.data.bin,
+      accountNumber: result.data.accountNumber,
+      accountName: result.data.accountName,
+      amount: result.data.amount || order.totalAmount,
+      description: result.data.description || order.orderCode,
+    });
 
     return NextResponse.json({
       success: true,
       configured: true,
       data: {
         ...result.data,
-        qrImageUrl: qrImageUrl || fallbackQrImageUrl,
+        qrImageUrl,
         fallbackQrImageUrl,
       },
     });

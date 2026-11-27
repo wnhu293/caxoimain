@@ -1,15 +1,20 @@
 import { NextResponse } from "next/server";
 import { getOrderByIdFromMySql } from "@/lib/mysql";
 import { syncOrderPaymentWithPayOs } from "@/lib/payosSync";
-import { getTrustedClientIp, verifySameOriginCsrf } from "@/lib/serverAuth";
+import { getTrustedClientIp } from "@/lib/serverAuth";
 import { consumeRateLimit, createRateLimitResponse } from "@/lib/rateLimit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
-  const csrfError = verifySameOriginCsrf(request);
-  if (csrfError) return csrfError;
+  const fetchSite = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  if (fetchSite === "cross-site") {
+    return NextResponse.json(
+      { success: false, message: "Yêu cầu cross-site không được phép." },
+      { status: 403 }
+    );
+  }
 
   try {
     const ip = getTrustedClientIp(request);
