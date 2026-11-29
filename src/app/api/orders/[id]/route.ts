@@ -12,12 +12,10 @@ import {
   resolveRequestOrigin,
   verifySameOriginCsrf,
 } from "@/lib/serverAuth";
-import { safeEqualStrings } from "@/lib/password";
-import { maskAddress, maskPersonName, maskPhone } from "@/lib/utils";
-import { consumeRateLimit, createRateLimitResponse } from "@/lib/rateLimit";
 import { isOrderPaidStatus } from "@/lib/paymentStatus";
 import { createOrGetPayOsPaymentLink, resolvePayOsConfig } from "@/lib/payos";
 import { syncOrderPaymentWithPayOs } from "@/lib/payosSync";
+import { verifyOrderTokenForRecord } from "@/lib/orderToken";
 import { Order } from "@/types";
 
 export const dynamic = "force-dynamic";
@@ -40,22 +38,9 @@ const ALLOWED_PAYMENT_STATUSES = new Set([
   "REFUNDED",
 ]);
 
-function extractOrderProof(request: Request): { token: string; phone: string } {
+function extractSignedAdminToken(request: Request): string {
   const { searchParams } = new URL(request.url);
-  const token = (searchParams.get("token") || request.headers.get("x-order-token") || "").trim();
-  const phone = (searchParams.get("phone") || request.headers.get("x-order-phone") || "").replace(/[^\d]/g, "");
-  return { token, phone };
-}
-
-function isOrderOwner(order: Order, proof: { token: string; phone: string }): boolean {
-  if (proof.token && order.trackingToken && safeEqualStrings(proof.token, order.trackingToken)) {
-    return true;
-  }
-  const orderDigits = (order.recipientPhone || "").replace(/[^\d]/g, "");
-  if (proof.phone && proof.phone.length >= 9 && orderDigits && safeEqualStrings(proof.phone, orderDigits)) {
-    return true;
-  }
-  return false;
+  return (searchParams.get("token") || request.headers.get("x-order-token") || "").trim();
 }
 
 export async function GET(
@@ -63,7 +48,34 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
+
+  // Cách A: Đã đăng nhập quyền SUPER_ADMIN hoặc STORE_MANAGER
+  const staffAuth = await requireStaffAuth(request, {
+    roles: ["SUPER_ADMIN", "STORE_MANAGER"],
+  });
+
+  // Cách B: Có chữ ký HMAC-SHA256 hợp lệ từ ORDER_LINK_SECRET
+  const signedToken = extractSignedAdminToken(request);
+
+  // Chặn sớm nếu không có cả phiên Admin lẫn token chữ ký
+  if (!staffAuth.ok && !signedToken) {
+    return NextResponse.json(
+      { success: false, message: "Forbidden. Chỉ Quản trị viên mới có quyền kiểm tra chi tiết đơn hàng." },
+      { status: 403 }
+    );
+  }
+
   let order = await getOrderByIdFromMySql(id);
+
+  if (!staffAuth.ok) {
+    const validSignedToken = verifyOrderTokenForRecord(id, order, signedToken);
+    if (!validSignedToken) {
+      return NextResponse.json(
+        { success: false, message: "Forbidden. Liên kết kiểm tra đơn hàng không hợp lệ hoặc không có quyền truy cập." },
+        { status: 403 }
+      );
+    }
+  }
 
   if (!order) {
     return NextResponse.json(
@@ -86,12 +98,11 @@ export async function GET(
 
       if (cfg.isConfigured) {
         if (order.status === "PENDING_PAYMENT" && (!order.payosQrCode || !order.payosCheckoutUrl)) {
-          const origin = resolveRequestOrigin(request);
-          const orderPageUrl = `${origin.replace(/\/+$/, "")}/order/${encodeURIComponent(order.orderCode)}`;
+          const origin = resolveRequestOrigin(request).replace(/\/+$/, "");
           const linkRes = await createOrGetPayOsPaymentLink({
             order,
-            returnUrl: `${orderPageUrl}?payos=success`,
-            cancelUrl: `${orderPageUrl}?payos=cancel`,
+            returnUrl: `${origin}/cart?payos=success`,
+            cancelUrl: `${origin}/cart?payos=cancel`,
           });
 
           if (linkRes.ok) {
@@ -130,50 +141,13 @@ export async function GET(
     }
   }
 
-  const staff = await getAuthenticatedStaff(request);
-  const proof = extractOrderProof(request);
-  const hasFullAccess =
-    Boolean(staff && (staff.role === "SUPER_ADMIN" || staff.permissions.includes("orders.view"))) ||
-    isOrderOwner(order, proof);
-
-  if (!hasFullAccess) {
-    const ip = getTrustedClientIp(request);
-    const viewRl = await consumeRateLimit(`orders:view:${ip}`, 60, 60 * 1000);
-    if (!viewRl.allowed) {
-      return createRateLimitResponse(
-        viewRl.retryAfterSeconds,
-        `Bạn đã truy vấn thông tin đơn hàng quá nhiều lần. Vui lòng thử lại sau ${viewRl.retryAfterSeconds} giây.`
-      );
-    }
-  }
-
   const settings = await getBusinessSettingsFromMySql();
-
-  const responseOrder: Order = hasFullAccess
-    ? { ...order, trackingToken: undefined }
-    : {
-        ...order,
-        recipientName: maskPersonName(order.recipientName),
-        recipientPhone: maskPhone(order.recipientPhone),
-        companyName: undefined,
-        buildingName: order.buildingName ? maskAddress(order.buildingName) : undefined,
-        deliveryAddress: order.deliveryAddress ? maskAddress(order.deliveryAddress) : undefined,
-        floorRoom: undefined,
-        deliveryNotes: undefined,
-        shipperName: order.shipperName ? maskPersonName(order.shipperName) : undefined,
-        shipperPhone: order.shipperPhone ? maskPhone(order.shipperPhone) : undefined,
-        trackingToken: undefined,
-        items: (order.items || []).map((item) => ({
-          ...item,
-          recipientLabel: undefined,
-          itemNotes: undefined,
-        })),
-      };
+  const responseOrder: Order = { ...order, trackingToken: undefined };
 
   return NextResponse.json({
     success: true,
     data: responseOrder,
-    isOwner: hasFullAccess,
+    isOwner: true,
     settings,
     payosConfigured,
     payosInitError,
@@ -347,34 +321,23 @@ export async function DELETE(
 
   const staff = await getAuthenticatedStaff(request);
   const isAuthorizedStaff = Boolean(
-    staff && (staff.role === "SUPER_ADMIN" || staff.permissions.includes("orders.cancel"))
+    staff &&
+      (staff.role === "SUPER_ADMIN" ||
+        staff.role === "STORE_MANAGER" ||
+        staff.permissions.includes("orders.cancel"))
   );
 
-  if (!isAuthorizedStaff) {
-    const cancelRl = await consumeRateLimit(`orders:cancel:${ip}`, 10, 60 * 1000);
-    if (!cancelRl.allowed) {
-      return createRateLimitResponse(cancelRl.retryAfterSeconds);
-    }
+  const signedToken = extractSignedAdminToken(request);
+  const hasValidAdminToken =
+    !isAuthorizedStaff && Boolean(signedToken)
+      ? verifyOrderTokenForRecord(id, currentOrder, signedToken)
+      : false;
 
-    // Khách hàng chỉ được tự hủy khi cung cấp đúng trackingToken/SĐT VÀ đơn còn PENDING_PAYMENT + UNPAID
-    const proof = extractOrderProof(request);
-    if (!isOrderOwner(currentOrder, proof)) {
-      return NextResponse.json(
-        { success: false, message: "Bạn không có quyền hủy đơn hàng này. Vui lòng liên hệ hotline quán." },
-        { status: 401 }
-      );
-    }
-
-    if (currentOrder.status !== "PENDING_PAYMENT" || isOrderPaidStatus(currentOrder.paymentStatus)) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            "Đơn hàng đã được xác nhận hoặc đã thanh toán nên không thể tự hủy. Vui lòng gọi hotline quán để được hỗ trợ.",
-        },
-        { status: 403 }
-      );
-    }
+  if (!isAuthorizedStaff && !hasValidAdminToken) {
+    return NextResponse.json(
+      { success: false, message: "Forbidden. Chỉ Quản trị viên mới có quyền thao tác trên đơn hàng này." },
+      { status: 403 }
+    );
   }
 
   await updateOrderStatusInMySql(currentOrder.id, "CANCELLED", {
@@ -383,8 +346,8 @@ export async function DELETE(
 
   await recordAuditLogInMySql({
     actorId: isAuthorizedStaff && staff ? staff.id : null,
-    actorUsername: isAuthorizedStaff && staff ? staff.username : "customer",
-    actorRole: isAuthorizedStaff && staff ? staff.role : "CUSTOMER",
+    actorUsername: isAuthorizedStaff && staff ? staff.username : "admin:signed-link",
+    actorRole: isAuthorizedStaff && staff ? staff.role : "SUPER_ADMIN",
     action: "ORDER_CANCELLED",
     targetType: "ORDER",
     targetId: currentOrder.orderCode,

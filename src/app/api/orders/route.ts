@@ -32,9 +32,20 @@ function sanitizePublicOrder(o: Order): Order {
     deliveryAddress: o.deliveryAddress ? maskAddress(o.deliveryAddress) : undefined,
     floorRoom: undefined,
     deliveryNotes: undefined,
+    paymentNote: null,
+    baristaNotes: undefined,
     shipperName: o.shipperName ? maskPersonName(o.shipperName) : undefined,
     shipperPhone: o.shipperPhone ? maskPhone(o.shipperPhone) : undefined,
     trackingToken: undefined,
+    payosOrderCode: null,
+    payosPaymentLinkId: null,
+    payosCheckoutUrl: null,
+    payosQrCode: null,
+    payosBin: null,
+    payosAccountNumber: null,
+    payosAccountName: null,
+    payosDescription: null,
+    payosAmount: null,
     items: (o.items || []).map((item) => ({
       ...item,
       recipientLabel: undefined,
@@ -319,10 +330,16 @@ export async function POST(request: Request) {
       console.error("[Orders API] Lỗi gửi mail ngầm:", err);
     });
 
+    // Không trả trackingToken hay bất kỳ token nội bộ nào ra phía client
+    const clientOrderResponse: Order = {
+      ...newOrder,
+      trackingToken: undefined,
+    };
+
     return NextResponse.json({
       success: true,
       message: "Đặt hàng thành công!",
-      data: newOrder,
+      data: clientOrderResponse,
     });
   } catch (error) {
     console.error("[Orders POST Error]", error);

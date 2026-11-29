@@ -82,13 +82,12 @@ export async function POST(request: Request) {
       });
     }
 
-    const origin = resolveRequestOrigin(request);
-    const orderPageUrl = `${origin.replace(/\/+$/, "")}/order/${encodeURIComponent(order.orderCode)}`;
+    const origin = resolveRequestOrigin(request).replace(/\/+$/, "");
 
     const result = await createOrGetPayOsPaymentLink({
       order,
-      returnUrl: `${orderPageUrl}?payos=success`,
-      cancelUrl: `${orderPageUrl}?payos=cancel`,
+      returnUrl: `${origin}/cart?payos=success`,
+      cancelUrl: `${origin}/cart?payos=cancel`,
     });
 
     if (!result.ok) {

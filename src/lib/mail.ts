@@ -3,18 +3,31 @@ import { Order } from "@/types";
 import { getNotificationStaffEmails } from "@/lib/mysql";
 import { escapeHtml, getTelHref } from "@/lib/utils";
 import { isOrderPaidStatus } from "@/lib/paymentStatus";
+import { buildSignedAdminOrderUrl } from "@/lib/orderToken";
 
 function getTrustedBaseUrl(): string {
   const configured = (process.env.APP_PUBLIC_URL || process.env.NEXT_PUBLIC_SITE_URL || "").trim();
+  if (configured && !configured.includes("localhost")) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch {}
+  }
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
+  }
+  if (process.env.VERCEL_URL) {
+    return `https://${process.env.VERCEL_URL.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
+  }
   if (configured) {
     try {
       const parsed = new URL(configured);
       if (parsed.protocol === "http:" || parsed.protocol === "https:") {
         return parsed.origin;
       }
-    } catch {
-      // Fall through to safe local default
-    }
+    } catch {}
   }
   return "http://localhost:3000";
 }
@@ -76,8 +89,12 @@ function formatDateTime(isoString: string): string {
  * Tạo giao diện HTML Email tối ưu thương hiệu Cà Xòi Coffee
  * Toàn bộ dữ liệu khách hàng được escapeHtml để chống HTML/XSS injection.
  */
-export function generateOrderEmailHtml(order: Order): string {
+export function generateOrderEmailHtml(
+  order: Order,
+  options?: { includeAdminOrderLink?: boolean }
+): string {
   const baseUrl = getTrustedBaseUrl();
+  const includeAdminOrderLink = options?.includeAdminOrderLink !== false;
   const isTakeaway = order.orderType === "TAKEAWAY";
   const isGroupOrder = order.orderType === "GROUP_ORDER";
   const typeText = isTakeaway
@@ -101,7 +118,9 @@ export function generateOrderEmailHtml(order: Order): string {
 
   const kdsUrl = `${baseUrl}/kds`;
   const adminUrl = `${baseUrl}/admin`;
-  const orderUrl = `${baseUrl}/order/${encodeURIComponent(order.orderCode)}`;
+  const orderUrl = includeAdminOrderLink
+    ? buildSignedAdminOrderUrl(baseUrl, order.orderCode)
+    : "";
 
   const safeOrderCode = escapeHtml(order.orderCode);
   const safeRecipientName = escapeHtml(order.recipientName);
@@ -327,11 +346,17 @@ export function generateOrderEmailHtml(order: Order): string {
                   </td>
                 </tr>
               </table>
+              ${
+                orderUrl
+                  ? `
               <div style="margin-top:12px;">
-                <a href="${orderUrl}" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:#B45309;text-decoration:underline;">
-                  Xem trang theo dõi đơn hàng của khách hàng
+                <a href="${orderUrl}" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:#B45309;text-decoration:underline;font-weight:bold;">
+                  🔐 Kiểm tra chi tiết &amp; QR đơn hàng (Link mã hóa riêng cho Admin)
                 </a>
               </div>
+              `
+                  : ""
+              }
             </td>
           </tr>
 
@@ -367,7 +392,22 @@ export async function sendOrderNotificationEmail(
       return { success: false, sentTo: [], error: "NO_STAFF_EMAILS" };
     }
 
-    const recipientEmails = Array.from(new Set(staffList.map((s) => s.email)));
+    const adminEmails = Array.from(
+      new Set(
+        staffList
+          .filter((s) => s.role === "SUPER_ADMIN" || s.role === "STORE_MANAGER")
+          .map((s) => s.email)
+      )
+    );
+    const adminSet = new Set(adminEmails.map((e) => e.toLowerCase()));
+    const baristaOnlyEmails = Array.from(
+      new Set(
+        staffList
+          .filter((s) => s.role === "BARISTA" && !adminSet.has(s.email.toLowerCase()))
+          .map((s) => s.email)
+      )
+    );
+
     const transporter = getMailTransporter();
     if (!transporter) {
       return { success: false, sentTo: [], error: "SMTP_NOT_CONFIGURED" };
@@ -380,17 +420,32 @@ export async function sendOrderNotificationEmail(
       ? `☕ [ĐÃ THANH TOÁN] Đơn hàng #${cleanCode} từ ${cleanName} (${formatCurrency(order.totalAmount)})`
       : `🔔 [ĐƠN MỚI] Đơn hàng #${cleanCode} từ ${cleanName} - ${order.orderType === "TAKEAWAY" ? "Khách lấy mang đi" : "Giao văn phòng"}`;
 
-    const htmlContent = generateOrderEmailHtml(order);
+    const sentTo: string[] = [];
 
-    const info = await transporter.sendMail({
-      from: fromAddress,
-      to: recipientEmails.join(", "),
-      subject,
-      html: htmlContent,
-    });
+    if (adminEmails.length > 0) {
+      const adminHtml = generateOrderEmailHtml(order, { includeAdminOrderLink: true });
+      const info = await transporter.sendMail({
+        from: fromAddress,
+        to: adminEmails.join(", "),
+        subject,
+        html: adminHtml,
+      });
+      sentTo.push(...adminEmails);
+      console.log(`[Mail Service] Đã gửi email Admin đơn #${cleanCode}! MessageId:`, info.messageId);
+    }
 
-    console.log(`[Mail Service] Đã gửi email thông báo đơn #${cleanCode}! MessageId:`, info.messageId);
-    return { success: true, sentTo: recipientEmails };
+    if (baristaOnlyEmails.length > 0) {
+      const baristaHtml = generateOrderEmailHtml(order, { includeAdminOrderLink: false });
+      await transporter.sendMail({
+        from: fromAddress,
+        to: baristaOnlyEmails.join(", "),
+        subject,
+        html: baristaHtml,
+      });
+      sentTo.push(...baristaOnlyEmails);
+    }
+
+    return { success: sentTo.length > 0, sentTo };
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Unknown error";
     console.error("[Mail Service] Lỗi gửi email thông báo đơn hàng:", message);

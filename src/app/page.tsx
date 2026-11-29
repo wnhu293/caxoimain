@@ -19,7 +19,6 @@ import {
   Phone,
   ShoppingBag,
   ArrowRight,
-  Eye,
   X,
   CheckCircle2,
   LayoutGrid,
@@ -733,13 +732,6 @@ export default function HomePage() {
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                <Link
-                  href={`/order/${foundOrder.orderCode}`}
-                  className="group px-3.5 py-2 rounded-xl border border-pink-200 bg-white hover:bg-pink-50 text-coffee-900 text-xs font-bold transition-all duration-200 hover:-translate-y-0.5 flex items-center gap-1.5 shadow-sm active:scale-[0.97]"
-                >
-                  <Eye className="w-3.5 h-3.5 text-rose-500 transition-transform duration-200 group-hover:scale-110" />
-                  <span>Xem tiến trình</span>
-                </Link>
                 <button
                   type="button"
                   onClick={handleReorder}

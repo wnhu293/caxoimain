@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
 import Image from "next/image";
 import Link from "next/link";
 import {
@@ -31,15 +30,16 @@ import {
   sanitizeExternalUrl,
 } from "@/lib/utils";
 import { useBusinessSettings } from "@/lib/useBusinessSettings";
-import { OrderType, PaymentMethod } from "@/types";
+import { Order, OrderType, PaymentMethod } from "@/types";
 import XoiMiniIcon from "@/components/XoiMiniIcon";
 import BuildingLocationInput from "@/components/BuildingLocationInput";
+import CheckoutSuccessPanel from "@/components/CheckoutSuccessPanel";
 
 export default function CartCheckoutPage() {
-  const router = useRouter();
   const settings = useBusinessSettings();
   const { items, updateQuantity, removeItem, clearCart, totalItems, lyCount, totalPrice } = useCart();
   const minLyError = getMinLyValidationError(items);
+  const [submittedOrder, setSubmittedOrder] = useState<Order | null>(null);
 
   // Order Type
   const [orderType, setOrderType] = useState<OrderType>("OFFICE_DELIVERY");
@@ -70,6 +70,21 @@ export default function CartCheckoutPage() {
   // State
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
+
+  // Khôi phục biên lai thanh toán tại /cart nếu khách vừa quay về từ cổng payOS (?payos=...)
+  useEffect(() => {
+    try {
+      if (typeof window !== "undefined" && window.location.search.includes("payos=")) {
+        const savedReceipt = sessionStorage.getItem("caxoi_checkout_receipt");
+        if (savedReceipt) {
+          const parsed = JSON.parse(savedReceipt);
+          if (parsed && parsed.id && parsed.orderCode) {
+            setSubmittedOrder(parsed);
+          }
+        }
+      }
+    } catch {}
+  }, []);
 
   // Load group order checkout info if transferred from group session
   useEffect(() => {
@@ -277,22 +292,44 @@ export default function CartCheckoutPage() {
         throw new Error(data.message || "Lỗi tạo đơn hàng");
       }
 
-      // Lưu trackingToken & SĐT của chủ đơn để xem đầy đủ chi tiết & cho phép hủy khi chờ thanh toán
       try {
         localStorage.setItem("caxoi_customer_phone", cleanPhone);
-        if (data.data?.orderCode && data.data?.trackingToken) {
-          sessionStorage.setItem(`order_token_${data.data.orderCode}`, data.data.trackingToken);
-        }
+        sessionStorage.setItem("caxoi_checkout_receipt", JSON.stringify(data.data));
       } catch {}
 
-      // Success: clear cart and redirect to Order Tracking page
+      // Hiển thị biên lai & mã QR thanh toán trực tiếp tại /cart (ẩn hoàn toàn link /order/...)
+      setSubmittedOrder(data.data);
       clearCart();
-      router.push(`/order/${data.data.orderCode}`);
+      setIsSubmitting(false);
     } catch (err: any) {
       setFormError(err.message || "Có lỗi xảy ra, vui lòng thử lại");
       setIsSubmitting(false);
     }
   };
+
+  if (submittedOrder && items.length === 0) {
+    return (
+      <CheckoutSuccessPanel
+        order={submittedOrder}
+        onOrderUpdated={(updates) => {
+          setSubmittedOrder((prev) => {
+            if (!prev) return null;
+            const next = { ...prev, ...updates };
+            try {
+              sessionStorage.setItem("caxoi_checkout_receipt", JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+        }}
+        onReset={() => {
+          try {
+            sessionStorage.removeItem("caxoi_checkout_receipt");
+          } catch {}
+          setSubmittedOrder(null);
+        }}
+      />
+    );
+  }
 
   if (items.length === 0) {
     return (

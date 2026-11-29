@@ -2,23 +2,19 @@
 
 import React, { useState, useEffect } from "react";
 import Image from "next/image";
-import Link from "next/link";
 import {
   Search,
   X,
   Truck,
   Phone,
-  Clock,
   CheckCircle2,
   Coffee,
-  MapPin,
-  ExternalLink,
-  Receipt,
   AlertCircle,
   Package,
 } from "lucide-react";
 import { Order } from "@/types";
 import { formatVND } from "@/lib/utils";
+import { isOrderPaidStatus } from "@/lib/paymentStatus";
 import { useBusinessSettings } from "@/lib/useBusinessSettings";
 
 interface CustomerOrderLookupModalProps {
@@ -237,15 +233,21 @@ export default function CustomerOrderLookupModal({
                       </div>
                     </div>
 
-                    <Link
-                      href={`/order/${order.orderCode || order.id}`}
-                      onClick={onClose}
-                      className="inline-flex items-center gap-1 text-xs font-bold text-caramel hover:underline bg-caramel/10 border border-caramel/20 px-2.5 py-1 rounded-lg"
+                    <span
+                      className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                        isOrderPaidStatus(order.paymentStatus)
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          : order.paymentMethod === "COD"
+                          ? "bg-stone-100 text-stone-700 border-stone-200"
+                          : "bg-amber-50 text-amber-800 border-amber-200"
+                      }`}
                     >
-                      <Receipt className="w-3.5 h-3.5" />
-                      <span>Xem hóa đơn & QR</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </Link>
+                      {isOrderPaidStatus(order.paymentStatus)
+                        ? "✓ Đã thanh toán"
+                        : order.paymentMethod === "COD"
+                        ? "Thanh toán khi nhận (COD)"
+                        : "Chờ đối soát chuyển khoản"}
+                    </span>
                   </div>
 
                   {/* Shipment Progress Stepper */}
